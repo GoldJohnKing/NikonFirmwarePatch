@@ -26,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 STOCK_MAIN_SHA256 = '2b43a31c9de838f84b12416de4348a7004e65be07f853ec56ec2b10f3a8e3853'
@@ -136,13 +137,15 @@ def _monitor_row(guest, virtual):
     }
 
 
-def _make_patched_guest(base_guest, poke_mode):
+def _make_patched_guest(base_guest, poke_mode, sample_interval):
     """Wrap the stock movie-run Guest with the SETADS poke and monitors.
 
-    The poke and the 5-second samples ride the run loop's per-iteration
+    The poke and the samples ride the run loop's per-iteration
     ``log_fault_window()`` call, so no new thread or timer is introduced.
     The stop/cont pair around the poke is atomic from the loop's point of
-    view: it polls ``query-status`` only between iterations.
+    view: it polls ``query-status`` only between iterations. The monitor
+    itself lives in _VrdbMonitor, free of any Guest base, so its failure
+    paths stay unit-testable.
     """
 
     class VrdbGuest(base_guest):
@@ -150,14 +153,11 @@ def _make_patched_guest(base_guest, poke_mode):
             super().__init__(*args)
             self.data['vrdb_poke'] = None
             self.data['vrdb_samples'] = []
-            self._vrdb_poke_mode = poke_mode
-            self._vrdb_poke_done = False
-            self._vrdb_next_sample = 0.0
-            self._vrdb_gdb_attached = False
+            self._vrdb_monitor = _VrdbMonitor(poke_mode, sample_interval)
 
         def log_fault_window(self):
             try:
-                self._vrdb_tick()
+                self._vrdb_monitor.tick(self)
             except Exception as error:
                 self.data['vrdb_hook_error'] = repr(error)
             return super().log_fault_window()
@@ -170,53 +170,105 @@ def _make_patched_guest(base_guest, poke_mode):
                 self.data['vrdb_final_read_error'] = repr(error)
             return super().__exit__(kind, value, traceback)
 
-        def _vrdb_tick(self):
-            virtual = _virtual_seconds(self)
-            if self._vrdb_poke_mode is not None and not self._vrdb_poke_done \
-                    and virtual >= POKE_AT_SECONDS:
-                self._vrdb_poke(virtual)
-            if virtual >= self._vrdb_next_sample:
-                self.data['vrdb_samples'].append(_monitor_row(self, virtual))
-                self._vrdb_next_sample += SAMPLE_INTERVAL
+    return VrdbGuest
 
-        def _vrdb_poke(self, virtual):
-            self._vrdb_poke_done = True
-            poke = {'at_virtual_seconds': round(virtual, 3),
-                    'mode': self._vrdb_poke_mode}
+
+class _VrdbMonitor:
+    """Poke SETADS id 0x413 once and sample the monitor addresses.
+
+    Kept independent of the Guest class so the failure paths can be driven
+    by unit tests with a stub guest (qmp, rsp, read_bytes, data).
+    """
+
+    def __init__(self, poke_mode, sample_interval):
+        if sample_interval <= 0:
+            raise ValueError('sample_interval must be positive')
+        self.poke_mode = poke_mode
+        self.sample_interval = sample_interval
+        self.poke_done = False
+        self.next_sample = 0.0
+        self.gdb_attached = False
+
+    def tick(self, guest):
+        virtual = _virtual_seconds(guest)
+        if self.poke_mode is not None and not self.poke_done \
+                and virtual >= POKE_AT_SECONDS:
+            self.poke(guest, virtual)
+        if virtual >= self.next_sample:
+            guest.data['vrdb_samples'].append(_monitor_row(guest, virtual))
+            self.next_sample += self.sample_interval
+
+    def poke(self, guest, virtual):
+        self.poke_done = True
+        poke = {'at_virtual_seconds': round(virtual, 3),
+                'mode': self.poke_mode, 'ran': True}
+        # Store the record before any channel work: a mid-poke failure must
+        # leave evidence that the poke ran, not look like it never started.
+        guest.data['vrdb_poke'] = poke
+        try:
             if virtual >= FIRST_CONTACT_SECONDS:
                 poke['error'] = ('poke window missed: virtual time %.3f is '
                                  'not before the first movie contact at %.1f'
                                  % (virtual, FIRST_CONTACT_SECONDS))
-                self.data['vrdb_poke'] = poke
                 raise AssertionError(poke['error'])
-            self.qmp.command('stop')
+            guest.qmp.command('stop')
             try:
-                if not self._vrdb_gdb_attached:
-                    self.rsp('qSupported:multiprocess+', expect_ok=False)
-                    reply = self.rsp('vAttach;3', expect_ok=False,
-                                     accept_stop=True)
-                    if not reply.startswith(('T', 'S')):
-                        raise ValueError('could not attach the A53 debug '
-                                         'process: ' + reply)
-                    self.rsp('Hgp3.1')
-                    self._vrdb_gdb_attached = True
-                flags = _u32(self, BANK_FLAG_WORD)
-                poke['flags_bank8_before'] = hex(flags)
-                poke['routes_to_mirror'] = bool(flags & 0x40)
-                target = MIRROR_SLOT if poke['routes_to_mirror'] else BANK8_SLOT
-                poke['target'] = hex(target)
-                poke['mirror_slot_before'] = self.read_bytes(MIRROR_SLOT, 1)[0]
-                poke['bank8_slot_before'] = self.read_bytes(BANK8_SLOT, 1)[0]
-                payload = bytes([self._vrdb_poke_mode & 0xFF])
-                self.rsp('M%x,1:%s' % (target, payload.hex()))
-                poke['readback'] = self.read_bytes(target, 1)[0]
-                poke['mirror_slot_after'] = self.read_bytes(MIRROR_SLOT, 1)[0]
-                poke['bank8_slot_after'] = self.read_bytes(BANK8_SLOT, 1)[0]
+                self._write_setads(guest, poke)
             finally:
-                self.qmp.command('cont')
-            self.data['vrdb_poke'] = poke
+                guest.qmp.command('cont')
+        except Exception as error:
+            poke.setdefault('error', 'poke failed: ' + repr(error))
+            raise
 
-    return VrdbGuest
+    def _write_setads(self, guest, poke):
+        if not self.gdb_attached:
+            guest.rsp('qSupported:multiprocess+', expect_ok=False)
+            reply = guest.rsp('vAttach;3', expect_ok=False, accept_stop=True)
+            if not reply.startswith(('T', 'S')):
+                raise ValueError('could not attach the A53 debug '
+                                 'process: ' + reply)
+            guest.rsp('Hgp3.1')
+            self.gdb_attached = True
+        flags = _u32(guest, BANK_FLAG_WORD)
+        poke['flags_bank8_before'] = hex(flags)
+        poke['routes_to_mirror'] = bool(flags & 0x40)
+        target = MIRROR_SLOT if poke['routes_to_mirror'] else BANK8_SLOT
+        poke['target'] = hex(target)
+        poke['mirror_slot_before'] = guest.read_bytes(MIRROR_SLOT, 1)[0]
+        poke['bank8_slot_before'] = guest.read_bytes(BANK8_SLOT, 1)[0]
+        payload = bytes([self.poke_mode & 0xFF])
+        guest.rsp('M%x,1:%s' % (target, payload.hex()))
+        poke['readback'] = guest.read_bytes(target, 1)[0]
+        poke['mirror_slot_after'] = guest.read_bytes(MIRROR_SLOT, 1)[0]
+        poke['bank8_slot_after'] = guest.read_bytes(BANK8_SLOT, 1)[0]
+
+
+@contextmanager
+def _patched_run_environment(full_guest, runtime, main_sha, argv,
+                             patched_guest):
+    """Install the overrides run_movie.py needs and restore them after.
+
+    run_movie.py (executed via runpy in this process) reads ``sys.argv``
+    and resolves ``Guest``/``MAIN_SHA`` from the runtime and full_guest
+    module dicts at call time. Everything restores in the finally block,
+    so one failed run cannot leak modified globals into a caller that
+    reuses the process (Task 4 invokes run_vrdb_validation repeatedly).
+    """
+    stock_guest = full_guest.Guest
+    stock_sha_full_guest = full_guest.MAIN_SHA
+    stock_sha_runtime = runtime.MAIN_SHA
+    stock_argv = sys.argv
+    try:
+        full_guest.Guest = patched_guest
+        full_guest.MAIN_SHA = main_sha
+        runtime.MAIN_SHA = main_sha
+        sys.argv = argv
+        yield
+    finally:
+        full_guest.Guest = stock_guest
+        full_guest.MAIN_SHA = stock_sha_full_guest
+        runtime.MAIN_SHA = stock_sha_runtime
+        sys.argv = stock_argv
 
 
 RECORDING_FROM = 30.0
@@ -233,11 +285,12 @@ def _judge(poke, samples, final, evr_directory, gyr_files):
     gyr_names = sorted(gyr_files)
     judgment = {}
     if poke is None:
-        judgment['poke_readback_equals_mode'] = {'passed': False,
-                                                 'reason': 'poke never ran'}
+        judgment['poke_readback_equals_mode'] = {
+            'passed': False, 'reason': 'poke never ran (no poke record)'}
     elif 'error' in poke:
-        judgment['poke_readback_equals_mode'] = {'passed': False,
-                                                 'reason': poke['error']}
+        judgment['poke_readback_equals_mode'] = {
+            'passed': False,
+            'reason': 'poke ran but failed: ' + str(poke['error'])}
     else:
         judgment['poke_readback_equals_mode'] = {
             'passed': poke['readback'] == poke['mode'],
@@ -265,14 +318,20 @@ def _judge(poke, samples, final, evr_directory, gyr_files):
     return judgment
 
 
-def run_vrdb_validation(firmware, *, poke_mode, out_dir):
+def run_vrdb_validation(firmware, *, poke_mode, out_dir,
+                        sample_interval=SAMPLE_INTERVAL):
     """Poke SETADS id 0x413, run the fixed movie sequence, judge the chain.
 
     `firmware` is a Nikon firmware package (stock or diagnostic); its EG
     module minus the CRC trailer becomes the MAIN image. `poke_mode` is the
     byte to write (4 enables mode 4) or None to skip the poke. `out_dir`
     receives the QEMU run directory, the virtual card and the JSON report.
+    `sample_interval` is the monitor sampling period in virtual seconds
+    (5.0 by default; 1.0 gives the fine timeline used for break-point
+    localization).
     """
+    if sample_interval <= 0:
+        raise ValueError('sample_interval must be positive')
     firmware = Path(firmware)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -292,28 +351,25 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir):
     subprocess.run(['cp', '--sparse=always', str(blank), str(card)], check=True)
     _z8qemu_on_path()
     import full_guest
-    stock_guest = full_guest.Guest
-    full_guest.Guest = _make_patched_guest(stock_guest, poke_mode)
-    sys.argv = ['run_movie.py', '--firmware', str(main_path),
-                '--mcu', str(ROOT / 'z8-qemu/.local/firmware/EX.bi'),
-                '--qemu', str(ROOT / 'z8-qemu/.local/build/qemu-system-aarch64'),
-                '--raw', str(ROOT / 'z8-qemu/.local/liveview.raw'),
-                '--output', str(output), '--card', str(card),
-                '--contacts', str(Z8QEMU_TOOLS / 'native-movie-recording-contacts.json'),
-                '--seconds', '2400']
+    import runtime
+    argv = ['run_movie.py', '--firmware', str(main_path),
+            '--mcu', str(ROOT / 'z8-qemu/.local/firmware/EX.bi'),
+            '--qemu', str(ROOT / 'z8-qemu/.local/build/qemu-system-aarch64'),
+            '--raw', str(ROOT / 'z8-qemu/.local/liveview.raw'),
+            '--output', str(output), '--card', str(card),
+            '--contacts', str(Z8QEMU_TOOLS / 'native-movie-recording-contacts.json'),
+            '--seconds', '2400']
+    patched_guest = _make_patched_guest(full_guest.Guest, poke_mode,
+                                        sample_interval)
     harness_error = None
     import runpy
     try:
-        _z8qemu_on_path()
-        import runtime
-        import full_guest
-        runtime.MAIN_SHA = main_sha
-        full_guest.MAIN_SHA = main_sha
-        runpy.run_path(str(ROOT / 'z8-qemu/.local/run_movie.py'), run_name='__main__')
+        with _patched_run_environment(full_guest, runtime, main_sha, argv,
+                                      patched_guest):
+            runpy.run_path(str(ROOT / 'z8-qemu/.local/run_movie.py'),
+                           run_name='__main__')
     except BaseException as error:  # keep every artifact for the report
         harness_error = repr(error)
-    finally:
-        full_guest.Guest = stock_guest
     result = {}
     result_path = output / 'result.json'
     if result_path.exists():
@@ -343,6 +399,7 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir):
         'mode_word_samples': samples,
         'final': final,
         'recording_window': [RECORDING_FROM, RECORDING_UNTIL],
+        'sample_interval': sample_interval,
         'evr_directory_present': evr_directory,
         'evr_files': {name: len(data) for name in sorted(evr_files)},
         'gyr_files': {name: data.hex() for name, data in sorted(gyr_files.items())},

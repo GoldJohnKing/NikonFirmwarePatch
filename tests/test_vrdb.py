@@ -6,6 +6,8 @@ Building it here keeps the unit test offline; gyrodiag.qemu_card.py has no
 card-construction primitives of its own (it only snapshots and audits).
 """
 import struct
+import sys
+import types
 import unittest
 
 from gyrodiag.qemu_vrdb import extract_evr_files
@@ -105,6 +107,80 @@ class ExtractEvrFiles(unittest.TestCase):
         card = bytearray(card)
         card[start:start + len(root_entry)] = root_entry
         self.assertEqual(extract_evr_files(bytes(card)), {})
+
+
+class PatchedRunEnvironment(unittest.TestCase):
+    """The runpy harness reuses process globals; they must restore on exit."""
+
+    def test_overrides_apply_and_restore_even_after_exception(self):
+        from gyrodiag.qemu_vrdb import _patched_run_environment
+        full_guest = types.SimpleNamespace(Guest='stock-guest',
+                                           MAIN_SHA='stock-sha-full')
+        runtime = types.SimpleNamespace(MAIN_SHA='stock-sha-runtime')
+        argv_before = list(sys.argv)
+        with self.assertRaises(RuntimeError):
+            with _patched_run_environment(full_guest, runtime, 'new-sha',
+                                          ['run_movie.py'], 'patched-guest'):
+                self.assertEqual(full_guest.Guest, 'patched-guest')
+                self.assertEqual(full_guest.MAIN_SHA, 'new-sha')
+                self.assertEqual(runtime.MAIN_SHA, 'new-sha')
+                self.assertEqual(sys.argv, ['run_movie.py'])
+                raise RuntimeError('harness failed')
+        self.assertEqual(full_guest.Guest, 'stock-guest')
+        self.assertEqual(full_guest.MAIN_SHA, 'stock-sha-full')
+        self.assertEqual(runtime.MAIN_SHA, 'stock-sha-runtime')
+        self.assertEqual(sys.argv, argv_before)
+
+
+class _FakeQmp:
+    def command(self, name, *args, **kwargs):
+        if name == 'qom-get':
+            return '{"virtual_ns": 0}'
+        return None
+
+
+class _FailingPokeGuest:
+    """Stops and samples fine, but the gdb write channel is gone."""
+
+    def __init__(self):
+        self.data = {'vrdb_poke': None, 'vrdb_samples': []}
+        self.qmp = _FakeQmp()
+
+    def rsp(self, command, **kwargs):
+        raise RuntimeError('gdb gone')
+
+    def read_bytes(self, address, size):
+        return bytes(size)
+
+
+class VrdbMonitorPoke(unittest.TestCase):
+    """A poke that fails midway must still leave a labelled record."""
+
+    def test_failed_write_leaves_ran_and_error_fields(self):
+        from gyrodiag.qemu_vrdb import _VrdbMonitor
+        guest = _FailingPokeGuest()
+        monitor = _VrdbMonitor(4, 5.0)
+        with self.assertRaises(RuntimeError):
+            monitor.poke(guest, 10.0)
+        poke = guest.data['vrdb_poke']
+        self.assertIsNotNone(poke)
+        self.assertTrue(poke['ran'])
+        self.assertEqual(poke['mode'], 4)
+        self.assertIn('poke failed', poke['error'])
+        self.assertIn('gdb gone', poke['error'])
+        # A failed poke must not retry on later ticks.
+        monitor.tick(guest)
+        self.assertIs(guest.data['vrdb_poke'], poke)
+
+    def test_missed_window_records_error_without_write(self):
+        from gyrodiag.qemu_vrdb import _VrdbMonitor
+        guest = _FailingPokeGuest()
+        monitor = _VrdbMonitor(4, 5.0)
+        with self.assertRaises(AssertionError):
+            monitor.poke(guest, 16.5)
+        poke = guest.data['vrdb_poke']
+        self.assertTrue(poke['ran'])
+        self.assertIn('poke window missed', poke['error'])
 
 
 if __name__ == '__main__':
