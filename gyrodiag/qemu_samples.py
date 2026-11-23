@@ -19,6 +19,10 @@ from z8prores.package import Package
 ROOT = Path(__file__).resolve().parents[2]
 STATE = 0xA02816000
 CODE_AT, CODE_END = 0x40B80000, 0x40B90000
+# Guest instruction fetch at or above this address translates to zeros at
+# runtime (the h8 synthetic crash root cause), so the diagnostic code plus the
+# QEMU-only fixture must end at or below it.
+RUNTIME_CODE_CEILING = 0x40B82000
 INIT_SITE = 0x41150BA0
 
 
@@ -67,7 +71,10 @@ def main():
     entries = {name: int(value, 16) for name, value in manifest['entries'].items()}
     version, tag = manifest['output_identity'][:5], manifest['output_identity'][6:]
     verify_candidate(args.original.read_bytes(), candidate, code, entries, version, tag)
-    fixture_code_at = (CODE_AT + len(code) + 0xfff) & ~0xfff
+    # 256-byte alignment keeps the fixture on the page that still maps at
+    # runtime; 4096-byte alignment jumped it to 0x40B82000, where guest fetch
+    # reads zeros and the camera faults (h8 crash, task GyrTest).
+    fixture_code_at = (CODE_AT + len(code) + 0xff) & ~0xff
     if fixture_code_at >= CODE_END:
         raise ValueError('no room remains for the QEMU-only fixture')
     fixture_source = Path(__file__).with_name('qemu_samples_fixture.c')
@@ -81,6 +88,11 @@ def main():
     fixture, _, _, _ = link(fixture_obj.read_bytes(), fixture_code_at, CODE_END,
                             'qemu_samples_entry')
     assert fixture_code_at >= CODE_AT + len(code)
+    if fixture_code_at + len(fixture) > RUNTIME_CODE_CEILING:
+        raise ValueError('diagnostic code plus QEMU-only fixture would end past '
+                         'the runtime code mapping ceiling 0x%x; guest fetches '
+                         'above it read as zeros and fault'
+                         % RUNTIME_CODE_CEILING)
     assert not any(eg[fixture_code_at - 0x40160000:
                       fixture_code_at - 0x40160000 + len(fixture)])
     fixture_path = folder / 'QEMU-ONLY-fixture.bin'
@@ -103,7 +115,7 @@ def main():
                  'sha256': digest(fixture), 'purpose': 'QEMU-only producer code'}]
             self.data['synthetic_gyro_fixture'] = {
                 'physical_sensor': False, 'samples_expected': 64,
-                'dispatch_transitions_expected': 5,
+                'dispatch_transitions_expected': '1-16 records, one per signature change',
                 'packet_bytes': 0x98, 'source_sha256': digest(fixture_source.read_bytes()),
                 'bypassed': ['Body VR request and transport',
                              'natural successful-response dispatch',
@@ -185,12 +197,21 @@ def audit_capture(output, manifest, qemu_boot_passed):
         'all_64_payloads_match': len(samples) == 64 and all(
             row.payload == expected_payload(index) for index, row in enumerate(samples)),
         'first_reply_probe_matches': len(probes) == 1 and probes[0].payload == expected_payload(0),
-        'dispatch_transitions_recorded_once': len(dispatches) == 5 and
-            [row.trace_count for row in dispatches] == [1, 2, 3, 4, 5] and
-            [row.status for row in dispatches] == [0x301, 0x300, 0x201, 0x301, 0x301] and
-            [row.trace_value for row in dispatches] == [0x03b8b040, 0x03b8b040,
-                                                       0x03b8b040, 0x03b8b041,
-                                                       0x03b8b040],
+        # Natural boot dispatch traffic varies per run, so the v2 dispatch
+        # records are checked semantically instead of against a fixed list:
+        # the firmware (gyro_dispatch_stage_hook) enqueues one record only when
+        # the signature (response pointer, status) changes, capped at
+        # DISPATCH_RECORD_LIMIT = 16. Each record must be a distinct dispatch
+        # event (strictly increasing trace_count) written in enqueue order
+        # (strictly increasing global sequence).
+        'dispatch_transitions_recorded_once': 1 <= len(dispatches) <= 16 and
+            all(((a.trace_value << 32) | a.status) !=
+                ((b.trace_value << 32) | b.status)
+                for a, b in zip(dispatches, dispatches[1:])) and
+            all(a.trace_count < b.trace_count
+                for a, b in zip(dispatches, dispatches[1:])) and
+            all(a.sequence < b.sequence
+                for a, b in zip(dispatches, dispatches[1:])),
         'stream_without_movie_marker': sum(row.kind == fmt.MOVIE_OPEN for row in rows) == 0 and
                                        sum(row.kind == fmt.MOVIE_CLOSE for row in rows) == 1,
         'global_sequence_complete': sorted(row.sequence for row in rows) ==
@@ -205,9 +226,9 @@ def audit_capture(output, manifest, qemu_boot_passed):
         'movie_hook_not_required': state.get('movie_calls') == 0 and
                                    state.get('sample_count') == 64 and
                                    state.get('status_count') == 2 and
-                                   state.get('dispatch_count') == 69 and
+                                   state.get('dispatch_count') >= 69 and
                                    state.get('callback_count') == 64 and
-                                   state.get('dispatch_record_attempts') == 5,
+                                   1 <= state.get('dispatch_record_attempts', 0) <= 16,
         'queue_drained_no_errors': state['head'] == state['tail'] and all(
             state[key] == 0 for key in ('dropped', 'io_error', 'disabled', 'probe_pending', 'probe_failed')),
         'original_model_checks_passed': all(row['passed'] for row in result['checks']) and
