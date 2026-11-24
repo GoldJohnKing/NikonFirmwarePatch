@@ -534,6 +534,9 @@ class H9SetadsEnable(unittest.TestCase):
     TASK_SIGNAL = 0x40C002A0           # *(task + 0x50)
     VRDB_FLAG_WORD = 0xA03424E08       # flags[8] = 0xA03424B48 + 8*0x58
     VRDB_MIRROR_SLOT = 0xA03452803     # 0xA034523F0 + 0x413
+    VRDB_BANK8_BASE = 0x45A40000       # FUN_40d6cc94(8) resolved bank base
+    VRDB_MIRROR_BASE = 0xA034523F0     # RAM mirror table base
+    VRDB_COPY_BYTES = 0x1FFFC          # FUN_40d714f0 / FUN_40d6f204 length
     VRDB_MODE = 4
     VRDB_WRITEBACK_SUBMIT = 0x40D6D048
     VRDB_STOCK_CALLS = frozenset((
@@ -567,14 +570,23 @@ class H9SetadsEnable(unittest.TestCase):
         Task-object function pointers are tracked specially: the stock
         task objects store CLEAN at +0x48 and SIGNAL_TASK at +0x50 (the
         h8 writer already relies on both facts), so a load through the
-        known state pointer resolves those two calls.
+        known state pointer resolves those two calls. The pass also
+        records event addresses for the Ruling 11 ordering assertions:
+        the bank8->mirror copy loop, the 0x413 slot store and the flag
+        bit-6 write, plus every constant materialized into a register.
         """
         from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
         md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
         regs = {}
         tags = {}
         calls = []
-        found = {'flag_bit6_set': False, 'mirror_mode_store': False}
+        found = {'flag_bit6_set': False, 'mirror_mode_store': False,
+                 'copy_load_addr': None, 'copy_store_addr': None,
+                 'slot_store_addr': None, 'flag_flip_addr': None,
+                 'values_seen': set()}
+        byte_loads = []
+        byte_stores = []
+        backward_branches = []
 
         def canon(name):
             if name and name[0] in 'wx' and name[1:].isdigit():
@@ -601,6 +613,13 @@ class H9SetadsEnable(unittest.TestCase):
             dest = parts[0] if parts else ''
             dest_base = canon(dest)
             imm = parse_imm(ops)
+            if imm is not None and dest_base:
+                found['values_seen'].add(imm & 0xFFFFFFFFFFFFFFFF)
+            if mnemonic.startswith('b') or mnemonic in ('cbz', 'cbnz'):
+                match = re.search(r'#(0x[0-9a-fA-F]+)', ops)
+                if match and int(match.group(1), 16) < ins.address:
+                    backward_branches.append((int(match.group(1), 16),
+                                              ins.address))
             if mnemonic == 'mov':
                 kill(dest)
                 if imm is not None and dest_base:
@@ -630,7 +649,8 @@ class H9SetadsEnable(unittest.TestCase):
                             code[at:at + size], 'little')
                 else:
                     match = re.match(
-                        r'\[(x\d+)(?:, #(-?0x[0-9a-fA-F]+))?\]', rest)
+                        r'\[(x\d+)(?:, #(-?0x[0-9a-fA-F]+))?\]?(?:, #.+)?',
+                        rest)
                     if match and match.group(1) in regs:
                         base = regs[match.group(1)] + \
                             (int(match.group(2), 0)
@@ -638,6 +658,8 @@ class H9SetadsEnable(unittest.TestCase):
                         if base == self.VRDB_FLAG_WORD and \
                                 'b' not in mnemonic:
                             tags[dest_base] = 'flags_word'
+                        if 'b' in mnemonic:
+                            byte_loads.append((ins.address, dest_base, base))
                         # Task-object slots: the state pointer plus the
                         # fixed task offsets resolves CLEAN and
                         # SIGNAL_TASK for indirect blr whitelisting.
@@ -674,8 +696,9 @@ class H9SetadsEnable(unittest.TestCase):
                         kill(dest)
             elif mnemonic in ('str', 'stur', 'strb', 'sturb'):
                 rest = ops.split(',', 1)[1].strip() if ',' in ops else ''
-                match = re.match(r'\[(x\d+)(?:, #(-?0x[0-9a-fA-F]+))?\]',
-                                 rest)
+                match = re.match(
+                    r'\[(x\d+)(?:, #(-?0x[0-9a-fA-F]+))?\]?(?:, #.+)?',
+                    rest)
                 if not match or match.group(1) not in regs:
                     continue
                 base = regs[match.group(1)] + \
@@ -684,10 +707,14 @@ class H9SetadsEnable(unittest.TestCase):
                 if base == self.VRDB_FLAG_WORD and mnemonic in ('str', 'stur') \
                         and tags.get(source) == 'flags_or_bit6':
                     found['flag_bit6_set'] = True
+                    found['flag_flip_addr'] = ins.address
                 if base == self.VRDB_MIRROR_SLOT and \
                         mnemonic in ('strb', 'sturb') and \
                         regs.get(source) == self.VRDB_MODE:
                     found['mirror_mode_store'] = True
+                    found['slot_store_addr'] = ins.address
+                if mnemonic in ('strb', 'sturb'):
+                    byte_stores.append((ins.address, source, base))
             elif mnemonic == 'bl':
                 match = re.search(r'#(0x[0-9a-fA-F]+)', ops)
                 calls.append(int(match.group(1), 16) if match else None)
@@ -695,6 +722,32 @@ class H9SetadsEnable(unittest.TestCase):
                 calls.append(regs.get(canon(dest)))
             elif mnemonic in self._WRITES_DEST:
                 kill(dest)
+            if dest_base and dest_base in regs:
+                found['values_seen'].add(regs[dest_base])
+        # Pair the copy loop: a bank8-based byte load and a mirror-based
+        # byte store of the SAME register at the SAME table offset, both
+        # inside one backward-branch span (the loop body). Linear tracking
+        # evaluates the emitted loop body with its initial register state,
+        # so the first-pass addresses are the region bases plus offset 0.
+        for load_addr, source, load_eff in byte_loads:
+            offset = load_eff - self.VRDB_BANK8_BASE
+            if not 0 <= offset < self.VRDB_COPY_BYTES:
+                continue
+            for store_addr, store_source, store_eff in byte_stores:
+                store_offset = store_eff - self.VRDB_MIRROR_BASE
+                if not 0 <= store_offset < self.VRDB_COPY_BYTES:
+                    continue
+                if store_source != source or store_offset != offset:
+                    continue
+                if not store_addr > load_addr:
+                    continue
+                if any(head <= load_addr and store_addr < tail
+                       for head, tail in backward_branches):
+                    found['copy_load_addr'] = load_addr
+                    found['copy_store_addr'] = store_addr
+                    break
+            if found['copy_load_addr'] is not None:
+                break
         return found, calls
 
     def test_h9_enables_setads_via_mirror_route_without_flash_persist(self):
@@ -708,6 +761,29 @@ class H9SetadsEnable(unittest.TestCase):
         self.assertTrue(found['mirror_mode_store'],
                         'no byte store of mode %d to the mirror slot 0x%x '
                         'in the unit' % (self.VRDB_MODE, self.VRDB_MIRROR_SLOT))
+        # -- Ruling 11: copy bank 8 into the mirror before the flip -------
+        self.assertIsNotNone(found['copy_load_addr'],
+                             'no byte-copy loop reads the bank-8 base '
+                             '0x%x inside a loop' % self.VRDB_BANK8_BASE)
+        self.assertIsNotNone(found['slot_store_addr'],
+                             'no byte store of mode %d to the mirror slot '
+                             'was located' % self.VRDB_MODE)
+        self.assertIsNotNone(found['flag_flip_addr'],
+                             'no store of the OR-ed flag word was located')
+        self.assertLess(found['copy_load_addr'], found['slot_store_addr'],
+                        'the bank8->mirror copy must precede the 0x413 '
+                        'slot write')
+        self.assertLess(found['slot_store_addr'], found['flag_flip_addr'],
+                        'the 0x413 slot write must precede the bit-6 flip')
+        bounds = {self.VRDB_COPY_BYTES,
+                  self.VRDB_BANK8_BASE + self.VRDB_COPY_BYTES,
+                  self.VRDB_MIRROR_BASE + self.VRDB_COPY_BYTES}
+        self.assertTrue(bounds & found['values_seen'],
+                        'no materialized loop bound for the copy length '
+                        '0x%x (expected one of %s)'
+                        % (self.VRDB_COPY_BYTES,
+                           [hex(value) for value in sorted(bounds)]))
+        # -- call-target whitelist ----------------------------------------
         unresolved = [index for index, target in enumerate(calls)
                       if target is None]
         self.assertEqual(unresolved, [],
@@ -723,6 +799,47 @@ class H9SetadsEnable(unittest.TestCase):
         self.assertNotIn(self.VRDB_WRITEBACK_SUBMIT, calls,
                          'the unit must not call the stock write-back '
                          'notifier FUN_40d6d048 (flash persistence)')
+
+
+class H9MirrorCopySampling(unittest.TestCase):
+    """Ruling 11: ids routed through flags[8] must sample equal on both
+    regions after the flip, proving the h9 bank8->mirror copy."""
+
+    def test_monitor_row_samples_both_regions_per_id(self):
+        from gyrodiag.qemu_vrdb import (_monitor_row, SETADS_COPY_SAMPLE_IDS,
+                                        SETADS_TABLE, BANK8_BASE)
+        guest = _ScriptedGuest()
+        for sample_id in SETADS_COPY_SAMPLE_IDS:
+            guest.memory[SETADS_TABLE + sample_id] = bytes([0x5A])
+            guest.memory[BANK8_BASE + sample_id] = bytes([0x5A])
+        row = _monitor_row(guest, 10.0)
+        self.assertEqual(row['setads_copy_samples'],
+                         {hex(sample_id): [0x5A, 0x5A]
+                          for sample_id in SETADS_COPY_SAMPLE_IDS})
+        guest.memory[SETADS_TABLE + SETADS_COPY_SAMPLE_IDS[0]] = b'\x00'
+        row = _monitor_row(guest, 15.0)
+        first = hex(SETADS_COPY_SAMPLE_IDS[0])
+        self.assertEqual(row['setads_copy_samples'][first], [0x00, 0x5A])
+        self.assertNotIn(hex(0x413), row['setads_copy_samples'])
+
+    def test_judge_setads_copy_requires_flipped_rows_to_match(self):
+        from gyrodiag.qemu_vrdb import judge_setads_copy
+        matching = {'0x10': [3, 3], '0x111': [0, 0]}
+        good = [{'setads_flags_bank8': '0x40',
+                 'setads_copy_samples': dict(matching)},
+                {'setads_flags_bank8': '0x40',
+                 'setads_copy_samples': dict(matching)}]
+        self.assertTrue(judge_setads_copy(good)['passed'])
+        bad = [good[0], {'setads_flags_bank8': '0x40',
+                         'setads_copy_samples': {'0x10': [3, 4],
+                                                 '0x111': [0, 0]}}]
+        judgment = judge_setads_copy(bad)
+        self.assertFalse(judgment['passed'])
+        self.assertEqual(judgment['mismatched'], {'0x10': [[3, 4]]})
+        before_flip = [{'setads_flags_bank8': '0x0',
+                        'setads_copy_samples': {'0x10': [9, 3]}}]
+        self.assertFalse(judge_setads_copy(before_flip)['passed'])
+        self.assertEqual(judge_setads_copy(before_flip)['flipped_rows'], 0)
 
 
 if __name__ == '__main__':

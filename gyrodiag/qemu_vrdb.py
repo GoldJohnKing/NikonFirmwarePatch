@@ -108,6 +108,14 @@ POKE_AT_SECONDS = 10.0
 FIRST_CONTACT_SECONDS = 16.0
 SAMPLE_INTERVAL = 5.0
 
+#: Ruling 11 (Task 5 fix round): besides 0x413, ids routed through the
+#: flags[8] bit-6 mirror route that every monitor row samples from BOTH
+#: the RAM mirror and the bank-8 flash base. After the h9 bank8->mirror
+#: copy the two bytes must agree, proving the other consumers keep
+#: reading their persisted values. In QEMU bank 8 boots zero, so the
+#: equality is 0==0 there; the non-zero variant applies on hardware.
+SETADS_COPY_SAMPLE_IDS = (0x10, 0x111, 0x290, 0x41C, 0x4D5)
+
 GATE_POKE_FROM = 19.0               # before stream creation (~36.5 s build)
 GATE_POKE_UNTIL = 55.0              # partner appears at an unknown instant
 GATE_POKE_INTERVAL = 0.5
@@ -270,6 +278,10 @@ def _monitor_row(guest, virtual):
         'setads_flags_bank8': hex(_u32(guest, BANK_FLAG_WORD)),
         'setads_mirror_slot': guest.read_bytes(MIRROR_SLOT, 1)[0],
         'setads_bank8_slot': guest.read_bytes(BANK8_SLOT, 1)[0],
+        'setads_copy_samples': {hex(sample_id): [
+            guest.read_bytes(SETADS_TABLE + sample_id, 1)[0],
+            guest.read_bytes(BANK8_BASE + sample_id, 1)[0]]
+            for sample_id in SETADS_COPY_SAMPLE_IDS},
         'slot_count': _u32(guest, SLOT_COUNT),
         'wrap_flag': _u32(guest, WRAP_FLAG),
         'arm_thresholds': [_u32(guest, ARM_THRESHOLD_1),
@@ -618,6 +630,34 @@ class _VrdbMonitor:
         poke['readback'] = guest.read_bytes(target, 1)[0]
         poke['mirror_slot_after'] = guest.read_bytes(MIRROR_SLOT, 1)[0]
         poke['bank8_slot_after'] = guest.read_bytes(BANK8_SLOT, 1)[0]
+
+
+def judge_setads_copy(samples):
+    """Ruling 11 addition to the h9 acceptance rules.
+
+    Every sampled row whose flags word has bit 6 set (the h9 flip) must
+    read the RAM mirror equal to the bank-8 flash base for the sampled
+    ids besides 0x413, proving the h9 copy refreshed the mirror from the
+    persisted bank before the flip. Rows before the flip are ignored;
+    with no flipped row at all the judgment fails.
+    """
+    flipped = [row for row in samples
+               if int(row.get('setads_flags_bank8', '0x0'), 16) & 0x40]
+    pairs = {}
+    for row in flipped:
+        for key, pair in row.get('setads_copy_samples', {}).items():
+            pairs.setdefault(key, []).append(tuple(pair))
+    mismatched = {key: [list(pair) for pair in values
+                        if pair[0] != pair[1]]
+                  for key, values in pairs.items()
+                  if any(mirror != bank8 for mirror, bank8 in values)}
+    return {'passed': bool(pairs) and not mismatched,
+            'flipped_rows': len(flipped),
+            'sampled_ids': sorted(pairs),
+            'mismatched': {key: [list(pair) for pair in values]
+                           for key, values in mismatched.items()},
+            'reason': 'every flipped sample row must read the mirror '
+                      'equal to bank 8 for the sampled ids (Ruling 11)'}
 
 
 @contextmanager
