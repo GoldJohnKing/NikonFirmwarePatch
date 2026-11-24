@@ -640,6 +640,13 @@ def judge_setads_copy(samples):
     ids besides 0x413, proving the h9 copy refreshed the mirror from the
     persisted bank before the flip. Rows before the flip are ignored;
     with no flipped row at all the judgment fails.
+
+    ``nonzero_bank8_pairs`` counts the sampled pairs whose bank-8 byte
+    was non-zero; ``weak_form`` is True when that count is zero. QEMU
+    boots bank 8 zero, so an all-zero run proves nothing beyond 0==0 and
+    must stay distinguishable from the strong form: hardware persisted
+    values (or a pre-seeded bank 8) give non-zero pairs, and only then
+    does equality prove the copy.
     """
     flipped = [row for row in samples
                if int(row.get('setads_flags_bank8', '0x0'), 16) & 0x40]
@@ -651,13 +658,20 @@ def judge_setads_copy(samples):
                         if pair[0] != pair[1]]
                   for key, values in pairs.items()
                   if any(mirror != bank8 for mirror, bank8 in values)}
+    nonzero = sum(1 for values in pairs.values()
+                  for mirror, bank8 in values if bank8 != 0)
     return {'passed': bool(pairs) and not mismatched,
             'flipped_rows': len(flipped),
             'sampled_ids': sorted(pairs),
             'mismatched': {key: [list(pair) for pair in values]
                            for key, values in mismatched.items()},
+            'nonzero_bank8_pairs': nonzero,
+            'weak_form': nonzero == 0,
             'reason': 'every flipped sample row must read the mirror '
-                      'equal to bank 8 for the sampled ids (Ruling 11)'}
+                      'equal to bank 8 for the sampled ids (Ruling 11); '
+                      'weak_form=True means every sampled bank-8 byte was '
+                      'zero, so equality cannot distinguish a real copy '
+                      'from no copy'}
 
 
 @contextmanager
@@ -970,6 +984,7 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
         'evr_files': {name: len(data) for name in sorted(evr_files)},
         'gyr_files': {name: data.hex() for name, data in sorted(gyr_files.items())},
         'judgment': judgment,
+        'setads_copy_judgment': judge_setads_copy(samples),
         'checks_total': len(result.get('checks', [])),
         'delivered_contacts': len(result.get('delivered_contacts', [])),
         'card_path': str(card),
@@ -986,4 +1001,5 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
             'gyr_files': {name: data.hex() for name, data in sorted(gyr_files.items())},
             'report_path': str(report_path),
             'judgment': judgment,
+            'setads_copy_judgment': report['setads_copy_judgment'],
             'harness_error': harness_error}

@@ -841,6 +841,29 @@ class H9MirrorCopySampling(unittest.TestCase):
         self.assertFalse(judge_setads_copy(before_flip)['passed'])
         self.assertEqual(judge_setads_copy(before_flip)['flipped_rows'], 0)
 
+    def test_judge_setads_copy_marks_the_weak_form_explicitly(self):
+        from gyrodiag.qemu_vrdb import judge_setads_copy
+        zero = [{'setads_flags_bank8': '0x40',
+                 'setads_copy_samples': {'0x10': [0, 0], '0x111': [0, 0]}}]
+        weak = judge_setads_copy(zero)
+        self.assertTrue(weak['passed'])
+        self.assertTrue(weak['weak_form'])
+        self.assertEqual(weak['nonzero_bank8_pairs'], 0)
+        strong_ok = [{'setads_flags_bank8': '0x40',
+                      'setads_copy_samples': {'0x10': [7, 7],
+                                              '0x111': [0, 0]}}]
+        strong = judge_setads_copy(strong_ok)
+        self.assertTrue(strong['passed'])
+        self.assertFalse(strong['weak_form'])
+        self.assertEqual(strong['nonzero_bank8_pairs'], 1)
+        strong_bad = [{'setads_flags_bank8': '0x40',
+                       'setads_copy_samples': {'0x10': [7, 9]}}]
+        failed = judge_setads_copy(strong_bad)
+        self.assertFalse(failed['passed'])
+        self.assertFalse(failed['weak_form'])
+        self.assertEqual(failed['nonzero_bank8_pairs'], 1)
+        self.assertEqual(failed['mismatched'], {'0x10': [[7, 9]]})
+
 
 if __name__ == '__main__':
     unittest.main()
