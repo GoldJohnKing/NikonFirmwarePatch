@@ -283,7 +283,7 @@ def _monitor_row(guest, virtual):
 
 def _make_patched_guest(base_guest, poke_mode, sample_interval, poke_plan=(),
                         enable_channel1=False, ring_pattern=None,
-                        enable_vrmx_dispatch=False):
+                        enable_vrmx_dispatch=False, ramdmp_load_model=False):
     """Wrap the stock movie-run Guest with the pokes and monitors.
 
     The pokes and the samples ride the run loop's per-iteration
@@ -315,6 +315,15 @@ def _make_patched_guest(base_guest, poke_mode, sample_interval, poke_plan=(),
             except Exception as error:
                 self.data['vrdb_hook_error'] = repr(error)
             return super().log_fault_window()
+
+        def __enter__(self):
+            # The harness edits self.command until the `with` statement, so
+            # the machine property can only be appended at launch time.
+            if ramdmp_load_model:
+                index = self.command.index('-M') + 1
+                self.command[index] += ',ramdmp-load-model=on'
+                self.data['vrdb_ramdmp_load_model'] = True
+            return super().__enter__()
 
         def __exit__(self, kind, value, traceback):
             try:
@@ -800,7 +809,7 @@ def _judge(poke, samples, final, evr_directory, gyr_files, *,
 def run_vrdb_validation(firmware, *, poke_mode, out_dir,
                         sample_interval=SAMPLE_INTERVAL, poke_plan=None,
                         enable_channel1=False, ring_pattern=None,
-                        enable_vrmx_dispatch=False):
+                        enable_vrmx_dispatch=False, ramdmp_load_model=False):
     """Poke SETADS id 0x413, run the fixed movie sequence, judge the chain.
 
     `firmware` is a Nikon firmware package (stock or diagnostic); its EG
@@ -817,6 +826,9 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
     pokes plus channel-1 pointer fills; also adds the armed resets).
     `ring_pattern` (bytes, multiple of 12) injects one 12-byte frame per
     500 ms into the three gyro snapshot ring slots (Task 4 Part B).
+    `ramdmp_load_model` appends the z8-qemu machine property
+    ``ramdmp-load-model=on`` (DECLARED: the one diagnostic-dump load at
+    0x40c07c24 reads 0 instead of stopping on unmodelled device words).
     """
     if sample_interval <= 0:
         raise ValueError('sample_interval must be positive')
@@ -855,7 +867,8 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
     patched_guest = _make_patched_guest(full_guest.Guest, poke_mode,
                                         sample_interval, poke_plan,
                                         enable_channel1, ring_pattern,
-                                        enable_vrmx_dispatch)
+                                        enable_vrmx_dispatch,
+                                        ramdmp_load_model)
     harness_error = None
     import runpy
     try:
@@ -895,6 +908,7 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
         'harness_error': harness_error,
         'hook_error': result.get('vrdb_hook_error'),
         'final_read_error': result.get('vrdb_final_read_error'),
+        'ramdmp_load_model': bool(ramdmp_load_model),
         'firmware': str(firmware),
         'main_sha256': main_sha,
         'stock_main': main_sha == STOCK_MAIN_SHA256,

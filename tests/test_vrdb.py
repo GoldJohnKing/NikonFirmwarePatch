@@ -448,6 +448,40 @@ class Task4Judgments(unittest.TestCase):
             tight['gyr_contents_follow_ring_pattern']['passed'])
 
 
+class _StubBase:
+    """Minimal Guest stand-in: command list plus context-manager."""
+
+    def __init__(self):
+        self.data = {}
+        self.command = ['qemu', '-M', 'nikon-z8-full-lab,zr-sd-empty-fixture=on']
+
+    def log_fault_window(self):
+        return '', False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        return False
+
+
+class RamdmpLoadModelProperty(unittest.TestCase):
+
+    def test_property_appended_at_enter_after_harness_edits(self):
+        from gyrodiag.qemu_vrdb import _make_patched_guest
+        cls = _make_patched_guest(_StubBase, None, 5.0,
+                                  ramdmp_load_model=True)
+        guest = cls()
+        guest.command[2] += ',mcu-image=/firmware/EX.bi'  # late harness edit
+        with guest:
+            self.assertTrue(guest.command[2].endswith(',ramdmp-load-model=on'))
+            self.assertTrue(guest.data['vrdb_ramdmp_load_model'])
+        cls_off = _make_patched_guest(_StubBase, None, 5.0)
+        with cls_off() as plain:
+            self.assertNotIn('ramdmp-load-model', plain.command[2])
+            self.assertNotIn('vrdb_ramdmp_load_model', plain.data)
+
+
 class VrdbMonitorPoke(unittest.TestCase):
     """A poke that fails midway must still leave a labelled record."""
 
