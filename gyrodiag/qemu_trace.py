@@ -45,6 +45,10 @@ ROOT = Path(__file__).resolve().parents[2]
 STATUS_WORD_1C = 0xA03201524
 EVENT_GROUP = 0xA03E1BEC0          # movie engine event group; bit 8 pending
 STREAM_STATE = 0xA03E1C04C         # gate word: 1/2 in FUN_4103a228, 3/4 in b288
+# Diagnostic sampling only: this fixed address assumes the partner object
+# sits at the channel-table base.  The authoritative capability judgment is
+# the runtime pointer chase in qemu_vrdb.py (partner slot -> +0x9E0 ->
+# +0xD08), which makes no such assumption.
 PARTNER_D08 = 0xA0496E2F8 + 0xD08  # capability word FUN_4103b81c requires == 1
 ARMED_POKE_AT = 38.0               # after chain build (~36.5-37), before 2nd rec
 
@@ -88,10 +92,6 @@ class _TraceMonitor(_VrdbMonitor):
         """Send one rsp packet without waiting for its reply ('c' etc.)."""
         body = packet.encode()
         guest.gdb.sendall(b'$' + body + b'#' + f'{sum(body)&255:02x}'.encode())
-
-    @staticmethod
-    def _checksum_ok(packet):
-        return len(packet) >= 4 and packet[-3] == '#'
 
     def _drain_stop_packets(self, guest, timeout=0.25):
         """Read pending asynchronous stop packets; acknowledge each."""
@@ -241,6 +241,8 @@ class _TraceMonitor(_VrdbMonitor):
         ours = [p for p in packets if p.startswith('T05')]
         if not ours:
             return False
+        # Intentional truncation: a multi-T05 drain details only the last
+        # stop; all raw packets stay in hit['packets'].
         reason = ours[-1]
         hit = {'at_virtual_seconds': round(_virtual_seconds(guest), 3),
                'packets': packets}

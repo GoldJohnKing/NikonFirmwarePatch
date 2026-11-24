@@ -886,6 +886,7 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
     """
     if sample_interval <= 0:
         raise ValueError('sample_interval must be positive')
+    requested_poke_plan = poke_plan     # caller's argument, for the report
     channel_plan = channel1_poke_plan()
     if enable_channel1 or enable_vrmx_dispatch:
         poke_plan = list(poke_plan or ()) + channel_plan
@@ -967,7 +968,7 @@ def run_vrdb_validation(firmware, *, poke_mode, out_dir,
         'main_sha256': main_sha,
         'stock_main': main_sha == STOCK_MAIN_SHA256,
         'poke': poke,
-        'poke_plan': [list(entry) for entry in (poke_plan or ())],
+        'poke_plan': [list(entry) for entry in (requested_poke_plan or ())],
         'pokes': pokes,
         'capability_chases': chases,
         'vrmx_dispatches': dispatches,
