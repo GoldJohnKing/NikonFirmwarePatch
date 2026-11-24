@@ -5,6 +5,7 @@ cluster heap) holding an EVR directory with two 12-byte Gyr payloads.
 Building it here keeps the unit test offline; gyrodiag.qemu_card.py has no
 card-construction primitives of its own (it only snapshots and audits).
 """
+import re
 import struct
 import sys
 import types
@@ -510,6 +511,218 @@ class VrdbMonitorPoke(unittest.TestCase):
         poke = guest.data['vrdb_poke']
         self.assertTrue(poke['ran'])
         self.assertIn('poke window missed', poke['error'])
+
+
+class H9SetadsEnable(unittest.TestCase):
+    """Static assertions on the built diagnostic unit's machine code (h9).
+
+    gyrodiag.build.compile_code produces the exact byte blob that make_eg
+    places at the code cave, so disassembling those bytes is disassembling
+    the shipped unit. The assertions pin the Task 5 Step 3 contract: the
+    init hook must set bit 6 of the SETADS bank-8 flag word (getter routes
+    to the RAM mirror), must store mode 4 into the mirror slot for id
+    0x413, and must never call the stock write-back notifier
+    FUN_40d6d048 (flash persistence). Every direct or resolved indirect
+    call target must stay inside the unit or the known stock entry
+    whitelist.
+    """
+
+    CODE_BASE = 0x40B80000
+    STATE_VA = 0xA02816000
+    TASK_OBJECT_OFFSET = 0x30          # offsetof(State, task)
+    TASK_CLEAN = 0x40D2B8B8            # *(task + 0x48)
+    TASK_SIGNAL = 0x40C002A0           # *(task + 0x50)
+    VRDB_FLAG_WORD = 0xA03424E08       # flags[8] = 0xA03424B48 + 8*0x58
+    VRDB_MIRROR_SLOT = 0xA03452803     # 0xA034523F0 + 0x413
+    VRDB_MODE = 4
+    VRDB_WRITEBACK_SUBMIT = 0x40D6D048
+    VRDB_STOCK_CALLS = frozenset((
+        0x40EBD14C,   # ORIGINAL_T3
+        0x41150468,   # ORIGINAL_INIT
+        0x40EBF170,   # ORIGINAL_REQUEST
+        0x40CA1A4C,   # ORIGINAL_MOVIE_OPEN
+        0x40C011FC,   # FILE_TASK_DESC
+        0x40C0020C,   # CREATE_TASK
+        0x40C00298,   # RUN_TASK
+        0x40C002A0,   # SIGNAL_TASK
+        0x40D2BDAC,   # WAIT_EVENT
+        0x402DB1AC,   # EXISTS
+        0x402DAD04,   # CREATE
+        0x402DABB8,   # WRITE
+        0x402DAAAC,   # CLOSE
+        0x40D2B8B8,   # CLEAN
+    ))
+    # Instructions that write their first operand register. cmp/cmn only
+    # set NZCV and must not invalidate the operand's tracked value.
+    _WRITES_DEST = frozenset((
+        'mov', 'movk', 'mvn', 'neg', 'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh',
+        'ldrsw', 'ldur', 'ldurb', 'adr', 'adrp', 'add', 'sub', 'subs',
+        'adds', 'orr', 'and', 'ands', 'eor', 'bic', 'lsl', 'lsr', 'asr',
+        'sxtw', 'sxtb', 'sxth', 'uxtw', 'uxtb', 'cset', 'cinc', 'mul',
+        'madd', 'mrs', 'csel', 'csinc'))
+
+    def _scan_unit(self, code):
+        """One linear pass tracking register constants and memory tags.
+
+        Task-object function pointers are tracked specially: the stock
+        task objects store CLEAN at +0x48 and SIGNAL_TASK at +0x50 (the
+        h8 writer already relies on both facts), so a load through the
+        known state pointer resolves those two calls.
+        """
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+        md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+        regs = {}
+        tags = {}
+        calls = []
+        found = {'flag_bit6_set': False, 'mirror_mode_store': False}
+
+        def canon(name):
+            if name and name[0] in 'wx' and name[1:].isdigit():
+                return 'x' + name[1:]
+            return None
+
+        def kill(name):
+            base = canon(name)
+            if base:
+                regs.pop(base, None)
+                tags.pop(base, None)
+
+        def parse_imm(text):
+            match = re.search(r'#(-?0x[0-9a-fA-F]+|-?\d+)', text)
+            return int(match.group(1), 0) if match else None
+
+        def parse_shift(text):
+            match = re.search(r'lsl #(\d+)', text)
+            return int(match.group(1)) if match else 0
+
+        for ins in md.disasm(code, self.CODE_BASE):
+            mnemonic, ops = ins.mnemonic, ins.op_str
+            parts = [part.strip() for part in ops.split(',')]
+            dest = parts[0] if parts else ''
+            dest_base = canon(dest)
+            imm = parse_imm(ops)
+            if mnemonic == 'mov':
+                kill(dest)
+                if imm is not None and dest_base:
+                    regs[dest_base] = imm & 0xFFFFFFFFFFFFFFFF
+                elif len(parts) >= 2 and canon(parts[1]) and \
+                        canon(parts[1]) in regs:
+                    regs[dest_base] = regs[canon(parts[1])]
+            elif mnemonic == 'movk':
+                if dest_base in regs and imm is not None:
+                    shift = parse_shift(ops)
+                    mask = 0xFFFF << shift
+                    regs[dest_base] = (regs[dest_base] & ~mask) | \
+                                      ((imm & 0xFFFF) << shift)
+                    regs[dest_base] &= 0xFFFFFFFFFFFFFFFF
+                else:
+                    kill(dest)
+            elif mnemonic in ('ldr', 'ldur', 'ldrb', 'ldurb', 'ldrsw'):
+                kill(dest)
+                rest = ops.split(',', 1)[1].strip() if ',' in ops else ''
+                if rest.startswith('#') and dest_base:
+                    # pc-relative literal-pool load; capstone shows the
+                    # target address as the immediate.
+                    at = int(rest[1:], 0) - self.CODE_BASE
+                    size = 4 if dest.startswith('w') else 8
+                    if 0 <= at <= len(code) - size:
+                        regs[dest_base] = int.from_bytes(
+                            code[at:at + size], 'little')
+                else:
+                    match = re.match(
+                        r'\[(x\d+)(?:, #(-?0x[0-9a-fA-F]+))?\]', rest)
+                    if match and match.group(1) in regs:
+                        base = regs[match.group(1)] + \
+                            (int(match.group(2), 0)
+                             if match.group(2) else 0)
+                        if base == self.VRDB_FLAG_WORD and \
+                                'b' not in mnemonic:
+                            tags[dest_base] = 'flags_word'
+                        # Task-object slots: the state pointer plus the
+                        # fixed task offsets resolves CLEAN and
+                        # SIGNAL_TASK for indirect blr whitelisting.
+                        if base == self.STATE_VA + self.TASK_OBJECT_OFFSET \
+                                + 0x48:
+                            regs[dest_base] = self.TASK_CLEAN
+                        if base == self.STATE_VA + self.TASK_OBJECT_OFFSET \
+                                + 0x50:
+                            regs[dest_base] = self.TASK_SIGNAL
+            elif mnemonic == 'adrp' and dest_base:
+                match = re.search(r'#(0x[0-9a-fA-F]+)', ops)
+                kill(dest)
+                if match:
+                    regs[dest_base] = int(match.group(1), 16)
+            elif mnemonic in ('add', 'sub') and dest_base:
+                kill(dest)
+                if len(parts) >= 3 and canon(parts[1]) in regs and \
+                        imm is not None and '[' not in ops:
+                    delta = imm if mnemonic == 'add' else -imm
+                    regs[dest_base] = (regs[canon(parts[1])] + delta) & \
+                        0xFFFFFFFFFFFFFFFF
+            elif mnemonic == 'orr':
+                if dest_base:
+                    source = canon(parts[1]) if len(parts) > 1 else None
+                    if source in tags and source not in regs and \
+                            imm is not None and imm & 0x40:
+                        kill(dest)
+                        tags[dest_base] = 'flags_or_bit6'
+                    elif source in regs and imm is not None:
+                        kill(dest)
+                        regs[dest_base] = (regs[source] | imm) & \
+                                          0xFFFFFFFFFFFFFFFF
+                    else:
+                        kill(dest)
+            elif mnemonic in ('str', 'stur', 'strb', 'sturb'):
+                rest = ops.split(',', 1)[1].strip() if ',' in ops else ''
+                match = re.match(r'\[(x\d+)(?:, #(-?0x[0-9a-fA-F]+))?\]',
+                                 rest)
+                if not match or match.group(1) not in regs:
+                    continue
+                base = regs[match.group(1)] + \
+                    (int(match.group(2), 0) if match.group(2) else 0)
+                source = canon(dest)
+                if base == self.VRDB_FLAG_WORD and mnemonic in ('str', 'stur') \
+                        and tags.get(source) == 'flags_or_bit6':
+                    found['flag_bit6_set'] = True
+                if base == self.VRDB_MIRROR_SLOT and \
+                        mnemonic in ('strb', 'sturb') and \
+                        regs.get(source) == self.VRDB_MODE:
+                    found['mirror_mode_store'] = True
+            elif mnemonic == 'bl':
+                match = re.search(r'#(0x[0-9a-fA-F]+)', ops)
+                calls.append(int(match.group(1), 16) if match else None)
+            elif mnemonic == 'blr':
+                calls.append(regs.get(canon(dest)))
+            elif mnemonic in self._WRITES_DEST:
+                kill(dest)
+        return found, calls
+
+    def test_h9_enables_setads_via_mirror_route_without_flash_persist(self):
+        from gyrodiag.build import compile_code
+        code, entries, _, _ = compile_code('clang')
+        found, calls = self._scan_unit(code)
+        self.assertIn('gyro_init_hook', entries)
+        self.assertTrue(found['flag_bit6_set'],
+                        'no read-modify-write sets bit 6 of the SETADS '
+                        'flag word 0x%x in the unit' % self.VRDB_FLAG_WORD)
+        self.assertTrue(found['mirror_mode_store'],
+                        'no byte store of mode %d to the mirror slot 0x%x '
+                        'in the unit' % (self.VRDB_MODE, self.VRDB_MIRROR_SLOT))
+        unresolved = [index for index, target in enumerate(calls)
+                      if target is None]
+        self.assertEqual(unresolved, [],
+                         'indirect call with an unresolvable target at '
+                         'call index %r' % unresolved)
+        unit_end = self.CODE_BASE + len(code)
+        outside = [hex(target) for target in calls
+                   if not self.CODE_BASE <= target < unit_end and
+                   target not in self.VRDB_STOCK_CALLS]
+        self.assertEqual(outside, [],
+                         'call targets outside the unit and the stock '
+                         'entry whitelist: %s' % outside)
+        self.assertNotIn(self.VRDB_WRITEBACK_SUBMIT, calls,
+                         'the unit must not call the stock write-back '
+                         'notifier FUN_40d6d048 (flash persistence)')
 
 
 if __name__ == '__main__':

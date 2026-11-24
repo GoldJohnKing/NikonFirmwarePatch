@@ -59,6 +59,22 @@ typedef long s64;
 #endif
 #define FILE_SERVICE 0xA02E81610ul
 #define FILE_MISSING ((int)0x80000010u)
+/* Boot-time enable of the stock VrDb gyro recording, Task 3.5 candidate 2
+ * (tools/gyrodiag-vrdb-debug/breakpoint/conclusions.md, section (c)).
+ * VRDB_SETADS_FLAGS8 is the bank-8 entry of the stock flag table at
+ * 0xA03424B48 with 0x58-byte rows; its bit 6 routes the stock SETADS
+ * getter FUN_40d713d4 from the bank-8 flash base 0x45A40000 to the RAM
+ * mirror table at 0xA034523F0. VRDB_MIRROR_SLOT is the mirror byte for
+ * setting id 0x413, the VrDb mode the movie-side consumers read. Both
+ * addresses are plain stock DRAM outside this unit's code cave and data
+ * mirror window. The stock setter FUN_40d7144C writes the same mirror
+ * slot but then submits the bank-8 flash write-back through
+ * FUN_40d6d048(0x4380011,8); writing both locations directly keeps the
+ * enable in RAM only, with no flash programming and no service command. */
+#define VRDB_SETADS_FLAGS8 0xA03424E08ul
+#define VRDB_SETADS_MIRROR 0xA034523F0ul
+#define VRDB_SETADS_ID 0x413u
+#define VRDB_MODE 4u
 
 typedef struct {
     u8 task[0x60];                       /* stock task object uses +0x00..+0x53 */
@@ -580,11 +596,24 @@ __attribute__((used,section(".text.entry"))) void gyro_sample_hook(const void *r
     ORIGINAL_T3(reply);
 }
 
+/* Route the SETADS getter to the RAM mirror and set id 0x413 to mode 4,
+ * after the stock Body VR initializer succeeded. The order follows the
+ * route-first plan so the getter never serves the old slot value through
+ * the new route. Both writes are idempotent, so repeated init calls are
+ * harmless; neither the code cave nor the boot data mirror is written. */
+static void enable_vrdb_recording(void) {
+    *(volatile u32 *)VRDB_SETADS_FLAGS8|=0x40u;
+    *(volatile u8 *)(VRDB_SETADS_MIRROR+VRDB_SETADS_ID)=(u8)VRDB_MODE;
+}
+
 /* The replaced instruction at 0x41150BA0 was a tail branch to this stock
  * initializer. The descriptor is still in x0 at that site. */
 __attribute__((used)) u64 gyro_init_hook(void *stock_descriptor) {
     u64 result=ORIGINAL_INIT(stock_descriptor);
-    if(result) init_state();
+    if(result) {
+        init_state();
+        enable_vrdb_recording();
+    }
     return result;
 }
 

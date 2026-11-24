@@ -183,6 +183,24 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(verify_candidate(original, packet, code, entries, '00.01', 't0')['status'],
                          'PASS')
 
+    @unittest.skipUnless(FIRMWARE.is_file(), 'official firmware fixture absent')
+    def test_h9_identity_build_smoke(self):
+        """The h9 diagnostic identity builds and verifies end to end."""
+        original = FIRMWARE.read_bytes()
+        package = Package(original)
+        code, entries, _, _ = compile_code('clang')
+        self.assertLess(len(code), 0x10000)
+        eg, loader, edits = make_eg(package.eg, code, entries, '04.08', 'h9')
+        self.assertGreaterEqual(int(loader['end'], 16), 0x40B80000 + len(code))
+        identity = b'04.08.h9'
+        self.assertEqual(eg[0x14EAA90:0x14EAA90 + len(identity)], identity)
+        self.assertEqual(eg[len(eg) - 11:len(eg) - 11 + len(identity)],
+                         identity)
+        self.assertEqual(len(edits), 12)
+        packet, _ = package.replace_eg(eg, 'eg2070_0408h9.bi')
+        self.assertEqual(verify_candidate(original, packet, code, entries, '04.08', 'h9')['status'],
+                         'PASS')
+
 
 if __name__ == '__main__':
     unittest.main()
